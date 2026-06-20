@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# ローカルのタスクデータ（既定の保存先は ~/.dailytask だが念のため）
+.dailytask/
+tasks.json
+*.tmp

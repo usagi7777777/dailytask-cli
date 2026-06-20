@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""
+dailytask-cli (dt) — 毎日のタスク管理を楽にする、開発者向けローカルファーストCLI。
+
+MVP（優先機能1+2）:
+  1. ゼロ摩擦の自然言語キャプチャ   dt a "金曜までにスライド #仕事 !high"
+  2. スマートな今日ビュー             dt              （"いまこれ1件"を提案）
+     ＋ ワンキー完了                   dt d <id>
+
+設計方針:
+  - 依存ゼロ（Python標準ライブラリのみ）。`./dt` で即実行。
+  - データはプレーンなJSON（既定: ~/.dailytask/tasks.json）。人間可読でgit差分管理しやすい。
+  - 環境変数 DAILYTASK_HOME でデータ保存先を変更可能（テスト・複数プロファイル用）。
+  - NO_COLOR / 非TTY出力時はANSIカラーを自動でオフ（記号で意味が壊れないよう冗長化）。
+
+将来（アーキ案ロードマップ）: 単一バイナリ配布はGoへ移植 / クラウド同期はPro機能。
+"""
+
+import os
+import sys
+import json
+import re
+from datetime import date, datetime, timedelta
+
+# ---------------------------------------------------------------------------
+# 保存先
+# ---------------------------------------------------------------------------
+HOME = os.environ.get("DAILYTASK_HOME") or os.path.join(os.path.expanduser("~"), ".dailytask")
+DB_PATH = os.path.join(HOME, "tasks.json")
+
+PRIORITY_ORDER = {"high": 0, "med": 1, "low": 2, None: 3}
+PRIORITY_MARK = {"high": "🔴", "med": "🟡", "low": "⚪", None: " "}
+PRIORITY_LABEL = {"high": "高", "med": "中", "low": "低", None: ""}
+
+WEEKDAYS_JP = {"月": 0, "火": 1, "水": 2, "木": 3, "金": 4, "土": 5, "日": 6}
+WEEKDAY_NAME = ["月", "火", "水", "木", "金", "土", "日"]
+
+
+# ---------------------------------------------------------------------------
+# 色（NO_COLOR / 非TTYで自動オフ）
+# ---------------------------------------------------------------------------
+def _use_color():
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("DAILYTASK_PLAIN"):
+        return False
+    return sys.stdout.isatty()
+
+
+COLOR = _use_color()
+
+
+def c(text, code):
+    if not COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def dim(t):    return c(t, "2")
+def bold(t):   return c(t, "1")
+def red(t):    return c(t, "31")
+def green(t):  return c(t, "32")
+def yellow(t): return c(t, "33")
+def cyan(t):   return c(t, "36")
+
+
+# ---------------------------------------------------------------------------
+# データ入出力
+# ---------------------------------------------------------------------------
+def load():
+    if not os.path.exists(DB_PATH):
+        return {"seq": 0, "tasks": []}
+    try:
+        with open(DB_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        sys.stderr.write(f"⚠ データファイルが読めませんでした: {DB_PATH}\n")
+        sys.exit(1)
+    data.setdefault("seq", 0)
+    data.setdefault("tasks", [])
+    return data
+
+
+def save(data):
+    os.makedirs(HOME, exist_ok=True)
+    tmp = DB_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DB_PATH)  # アトミックに書き換え
+
+
+# ---------------------------------------------------------------------------
+# 自然言語パース：  "金曜までにスライド作る #仕事 !high"
+#   → title, due(YYYY-MM-DD|None), tags[], priority(high|med|low|None)
+# ---------------------------------------------------------------------------
+def parse_input(text, today=None):
+    today = today or date.today()
+    tags = []
+    priority = None
+    due = None
+    removed = []  # 元テキストから取り除く部分文字列
+
+    # タグ  #xxx
+    for m in re.finditer(r"#(\S+)", text):
+        tags.append(m.group(1))
+        removed.append(m.group(0))
+
+    # 優先度  !high / !med / !low (省略形 !h !m !l)
+    pm = re.search(r"!(high|med(?:ium)?|low|h|m|l)\b", text, re.IGNORECASE)
+    if pm:
+        key = pm.group(1).lower()
+        priority = {"h": "high", "high": "high", "m": "med", "med": "med",
+                    "medium": "med", "l": "low", "low": "low"}[key]
+        removed.append(pm.group(0))
+
+    # 日付（優先順に最初の1つを採用）
+    due, due_span = _parse_due(text, today)
+    if due_span:
+        removed.append(due_span)
+
+    # タイトル生成：取り除いた断片を消す
+    title = text
+    for r in removed:
+        title = title.replace(r, " ", 1)
+    # 「まで」「までに」「に」などの助詞の残骸を整理
+    title = re.sub(r"までに|まで", " ", title)
+    title = re.sub(r"\s+", " ", title).strip()
+    title = title.strip("　 ")
+
+    return title, due, tags, priority
+
+
+def _parse_due(text, today):
+    # 1) 絶対日付 YYYY-MM-DD / YYYY/MM/DD
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return date(y, mo, d).isoformat(), m.group(0)
+        except ValueError:
+            pass
+
+    # 2) キーワード
+    kw = [
+        (r"明後日|あさって", 2),
+        (r"明日|あした|tomorrow", 1),
+        (r"今日|きょう|today", 0),
+    ]
+    for pat, delta in kw:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            return (today + timedelta(days=delta)).isoformat(), m.group(0)
+
+    # 3) 曜日（次の該当日。今日がその曜日なら今日）
+    m = re.search(r"(来週)?([月火水木金土日])曜(?:日)?", text)
+    if m:
+        target = WEEKDAYS_JP[m.group(2)]
+        delta = (target - today.weekday()) % 7
+        if m.group(1):  # 「来週」指定は1週間後ろ倒し
+            delta += 7
+        return (today + timedelta(days=delta)).isoformat(), m.group(0)
+
+    # 4) M/D（過去なら翌年扱い）
+    m = re.search(r"(?<!\d)(\d{1,2})[/-](\d{1,2})(?!\d)", text)
+    if m:
+        mo, d = int(m.group(1)), int(m.group(2))
+        try:
+            cand = date(today.year, mo, d)
+            if cand < today:
+                cand = date(today.year + 1, mo, d)
+            return cand.isoformat(), m.group(0)
+        except ValueError:
+            pass
+
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# 表示ヘルパー
+# ---------------------------------------------------------------------------
+def fmt_date(iso, today):
+    d = date.fromisoformat(iso)
+    delta = (d - today).days
+    wd = WEEKDAY_NAME[d.weekday()]
+    if delta == 0:
+        return "今日"
+    if delta == 1:
+        return "明日"
+    if delta < 0:
+        return f"{d.month}/{d.day}({wd}) {abs(delta)}日超過"
+    return f"{d.month}/{d.day}({wd})"
+
+
+def sort_key(t, today):
+    """並び順: 期限超過 → 優先度 → 期限が近い順 → 登録順。"""
+    overdue = 0
+    due_rank = 9_999_999
+    if t.get("due"):
+        days = (date.fromisoformat(t["due"]) - today).days
+        overdue = -1 if days < 0 else 0       # 超過を最優先
+        due_rank = days
+    return (overdue, PRIORITY_ORDER[t.get("priority")], due_rank, t["id"])
+
+
+def streak_days(tasks, today):
+    """直近で「1件以上完了した日」が何日連続しているか（今日 or 昨日起点）。"""
+    done_dates = {t["completed"] for t in tasks if t.get("completed")}
+    if not done_dates:
+        return 0
+    start = today
+    if today.isoformat() not in done_dates:
+        start = today - timedelta(days=1)
+        if start.isoformat() not in done_dates:
+            return 0
+    n = 0
+    cur = start
+    while cur.isoformat() in done_dates:
+        n += 1
+        cur -= timedelta(days=1)
+    return n
+
+
+def progress_bar(done, total, width=10):
+    if total <= 0:
+        return "─" * width
+    filled = round(width * done / total)
+    return "█" * filled + "░" * (width - filled)
+
+
+# ---------------------------------------------------------------------------
+# コマンド: add
+# ---------------------------------------------------------------------------
+def cmd_add(args):
+    text = " ".join(args).strip()
+    if not text:
+        print("  何を追加しますか？  例:  dt a \"牛乳買う 明日 #生活\"")
+        return 1
+    today = date.today()
+    title, due, tags, priority = parse_input(text, today)
+    if not title:
+        print("  タスクの内容が読み取れませんでした。例:  dt a \"スライド作る 金曜 !high\"")
+        return 1
+
+    data = load()
+    data["seq"] += 1
+    task = {
+        "id": data["seq"],
+        "title": title,
+        "due": due,
+        "tags": tags,
+        "priority": priority,
+        "done": False,
+        "created": today.isoformat(),
+        "completed": None,
+    }
+    data["tasks"].append(task)
+    save(data)
+
+    # 出力（UXモック準拠）
+    meta = []
+    if due:
+        meta.append("📅 " + fmt_date(due, today))
+    for tg in tags:
+        meta.append("🏷 " + tg)
+    if priority:
+        meta.append(PRIORITY_MARK[priority] + " " + PRIORITY_LABEL[priority])
+
+    print()
+    print("  " + green("✓ 追加しました") + dim(f"  #{task['id']}"))
+    print("    " + bold(title))
+    if meta:
+        print("    " + "   ".join(meta))
+    print()
+    print(dim("  ヒント: 「dt」だけで今日の一覧が見れます"))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# コマンド: today（引数なし） / list
+# ---------------------------------------------------------------------------
+def cmd_today(show_all=False):
+    data = load()
+    today = date.today()
+    tasks = data["tasks"]
+
+    undone = [t for t in tasks if not t["done"]]
+    if not show_all:
+        # 今日ビュー: 期限が今日以前 or 期限なし（バックログ）を対象
+        undone = [t for t in undone
+                  if (t.get("due") is None) or (date.fromisoformat(t["due"]) <= today)]
+    undone.sort(key=lambda t: sort_key(t, today))
+
+    done_today = [t for t in tasks if t["done"] and t.get("completed") == today.isoformat()]
+    streak = streak_days(tasks, today)
+
+    wd = WEEKDAY_NAME[today.weekday()]
+    print()
+    header = f"  きょう {today.month}/{today.day} ({wd})"
+    if streak > 0:
+        header += "              " + yellow(f"🔥 {streak}日連続")
+    print(bold(header))
+    print()
+
+    if not undone and not done_today:
+        print("  やることゼロ 🎉  今日はおつかれさま")
+        print()
+        print(dim("  追加するには:  dt a \"やること\""))
+        return 0
+
+    # ▶ いま これ（先頭の1件）
+    if undone:
+        top = undone[0]
+        print("  " + cyan("▶ いま これ"))
+        print("  " + dim("─" * 38))
+        print("   " + _line(top, today))
+        print("  " + dim("─" * 38))
+        print()
+        for t in undone[1:]:
+            print("   " + _line(t, today))
+
+    # 完了（薄く）
+    if done_today:
+        print()
+        marks = "  ".join(dim("✓ " + t["title"]) for t in done_today)
+        print("   " + marks + dim(f"     ({len(done_today)}件完了)"))
+
+    # フッター
+    print()
+    remain = len(undone)
+    if remain:
+        foot = f"  {remain}件のこり"
+        if not done_today and streak >= 0:
+            foot += dim(f"  ·  完了で 🔥{streak + 1}日に")
+        print(foot)
+    print()
+    return 0
+
+
+def _line(t, today):
+    mark = PRIORITY_MARK[t.get("priority")]
+    title = t["title"]
+    extra = []
+    for tg in t.get("tags", []):
+        extra.append("#" + tg)
+    if t.get("due"):
+        d = date.fromisoformat(t["due"])
+        label = fmt_date(t["due"], today)
+        if d < today:
+            extra.append(red("〆 " + label))
+        elif d == today:
+            extra.append(cyan("〆 今日"))
+        else:
+            extra.append(dim("〆 " + label))
+    line = f"{mark}  {title}"
+    if extra:
+        line += "   " + dim(" ".join(e for e in extra if "〆" not in e))
+        for e in extra:
+            if "〆" in e:
+                line += "  " + e
+    return f"{dim('#' + str(t['id']))} {line}"
+
+
+# ---------------------------------------------------------------------------
+# コマンド: done
+# ---------------------------------------------------------------------------
+def cmd_done(args):
+    data = load()
+    today = date.today()
+
+    if not args:
+        undone = [t for t in data["tasks"] if not t["done"]]
+        if not undone:
+            print("  未完了のタスクはありません 🎉")
+            return 0
+        print("  完了するタスクのIDを指定してください:  dt d <id>")
+        print()
+        for t in sorted(undone, key=lambda t: sort_key(t, today)):
+            print("   " + _line(t, today))
+        return 1
+
+    try:
+        tid = int(args[0])
+    except ValueError:
+        print(f"  IDは数字で指定してください: dt d <id>（指定値: {args[0]}）")
+        return 1
+
+    task = next((t for t in data["tasks"] if t["id"] == tid), None)
+    if task is None:
+        print(f"  #{tid} のタスクが見つかりません")
+        return 1
+    if task["done"]:
+        print(f"  #{tid} はすでに完了しています: {task['title']}")
+        return 0
+
+    task["done"] = True
+    task["completed"] = today.isoformat()
+    save(data)
+
+    # 今日の進捗
+    considered = [t for t in data["tasks"]
+                  if (t.get("completed") == today.isoformat())
+                  or (not t["done"] and (t.get("due") is None or date.fromisoformat(t["due"]) <= today))]
+    done_today = [t for t in considered if t["done"]]
+    total = len(considered)
+    done_n = len(done_today)
+    streak = streak_days(data["tasks"], today)
+
+    print()
+    print("      " + yellow("✦ ✓ ✦"))
+    print("   " + bold(task["title"]) + "  " + green("完了！"))
+    print()
+    bar = progress_bar(done_n, total)
+    print(f"   今日 {done_n}/{total} 完了  {green(bar)}  {round(100*done_n/total) if total else 0}%")
+    remain = total - done_n
+    if remain == 1:
+        print(dim(f"   あと1件で 🔥{streak + 1}日達成"))
+    elif remain > 1:
+        print(dim(f"   あと{remain}件"))
+    else:
+        print(dim(f"   今日のタスク完了！ 🔥{streak}日連続"))
+    print()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# help
+# ---------------------------------------------------------------------------
+HELP = """dailytask-cli (dt) — 毎日のタスク管理を楽にするCLI
+
+使い方:
+  dt                      今日やることを表示（おすすめ順／"いまこれ1件"を提案）
+  dt a "<内容>"           タスクを追加（自然言語OK）   別名: add
+  dt d <id>               タスクを完了                 別名: done
+  dt ls [--all]           一覧（--allで期限先のものも） 別名: list
+  dt rm <id>              タスクを削除
+  dt help                 このヘルプ
+
+自然言語の書き方（add）:
+  日付   今日 / 明日 / 明後日 / 金曜 / 来週月曜 / 6/26 / 2026-06-30
+  タグ   #仕事  #生活
+  優先度 !high(!h) / !med(!m) / !low(!l)
+
+例:
+  dt a "金曜までにスライド作る #仕事 !high"
+  dt a 牛乳買う 明日 #生活
+  dt            # 今日ビュー
+  dt d 1        # #1 を完了
+
+データ: {db}
+"""
+
+
+def cmd_help():
+    print(HELP.format(db=DB_PATH))
+    return 0
+
+
+def cmd_list(args):
+    return cmd_today(show_all=("--all" in args or "-a" in args))
+
+
+def cmd_rm(args):
+    if not args:
+        print("  削除するIDを指定してください: dt rm <id>")
+        return 1
+    try:
+        tid = int(args[0])
+    except ValueError:
+        print(f"  IDは数字で指定してください（指定値: {args[0]}）")
+        return 1
+    data = load()
+    before = len(data["tasks"])
+    data["tasks"] = [t for t in data["tasks"] if t["id"] != tid]
+    if len(data["tasks"]) == before:
+        print(f"  #{tid} が見つかりません")
+        return 1
+    save(data)
+    print(f"  🗑  #{tid} を削除しました")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# ディスパッチ
+# ---------------------------------------------------------------------------
+def main(argv):
+    if not argv:
+        return cmd_today()
+
+    cmd = argv[0]
+    rest = argv[1:]
+
+    if cmd in ("a", "add"):
+        return cmd_add(rest)
+    if cmd in ("d", "done"):
+        return cmd_done(rest)
+    if cmd in ("ls", "list"):
+        return cmd_list(rest)
+    if cmd in ("rm", "remove", "del"):
+        return cmd_rm(rest)
+    if cmd in ("help", "-h", "--help"):
+        return cmd_help()
+
+    # 未知のコマンド → サジェスト（CLI不慣れ層へのやさしさ）
+    known = {"a": "add", "add": "add", "d": "done", "done": "done",
+             "ls": "list", "list": "list", "rm": "rm", "help": "help"}
+    print(f"  「{cmd}」は不明なコマンドです。")
+    # よくある打ち間違い
+    suggest = {"done": "d", "add": "a", "list": "ls", "delete": "rm"}.get(cmd)
+    if suggest:
+        print(f"  もしかして:  dt {suggest}")
+    print(dim("  使い方は  dt help  で確認できます"))
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
